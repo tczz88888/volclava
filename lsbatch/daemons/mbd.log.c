@@ -22,6 +22,7 @@
 #include "mbd.rsrclimit.h"
 #include <sched.h>
 #include <sys/prctl.h>
+#include <dirent.h>
 
 #define NL_SETN         10
 
@@ -89,6 +90,8 @@ static int              putEventRec1(char *);
 static int              log_jobdata(struct jData *, char *, int);
 static int              createEvent0File(void);
 static int              renameElogFiles(void);
+static int              switchLogMoveArchive(const char *, const char *, const char *);
+static int              compareArchiveNumber(const void *, const void *);
 static int              createAcct0File(void);
 
 void                    log_timeExpired(int, time_t);
@@ -5088,70 +5091,166 @@ static int
 renameElogFiles(void)
 {
     static char fname[] = "renameElogFiles";
-    int i;
-    int max;
-    int total;
-    char tmpfn[MAXFILENAMELEN], eventfn[MAXFILENAMELEN];
-    struct stat st;
+    DIR            *dirp;
+    struct dirent  *dp;
+    int            *nums = NULL;
+    int             count = 0;
+    int             alloc = 0;
+    int             gap;            /* first missing number, 1 based */
+    int             idx, num, len;
+    char            dirpath[MAXFILENAMELEN];
+    char            from[MAXFILENAMELEN + 32];
+    char            to[MAXFILENAMELEN + 32];
 
     if (logclass & (LC_TRACE))
         ls_syslog(LOG_DEBUG, "%s: Entering ... ", fname);
 
     chuser(managerId);
-    i = 0;
-    do {
-        sprintf(tmpfn, "%s/logdir/lsb.events.%d",
-                daemonParams[LSB_SHAREDIR].paramValue, ++i);
-    } while (stat(tmpfn, &st) == 0);
 
-    /* a failed stat is not a gap: shifting into it would overwrite an
-     * existing archive */
-    if (errno != ENOENT) {
+    snprintf(dirpath, sizeof(dirpath), "%s/logdir",
+             daemonParams[LSB_SHAREDIR].paramValue);
+
+    /* one directory pass gives the exact set of archives, gaps included */
+    if ((dirp = opendir(dirpath)) == NULL) {
         int saveErrno = errno;
 
         chuser(batchId);
-        ls_syslog(LOG_ERR, I18N_FUNC_S_FAIL_M, fname, "stat", tmpfn);
+        ls_syslog(LOG_ERR, I18N_FUNC_S_FAIL_M, fname, "opendir", dirpath);
         errno = saveErrno;
         return (-1);
     }
 
-    max = i;
+    while ((dp = readdir(dirp)) != NULL) {
+        num = 0;
+        len = 0;
+        if (sscanf(dp->d_name, "lsb.events.%d%n", &num, &len) != 1
+            || dp->d_name[len] != '\0' || num <= 0)
+            continue;
 
-    /*
-     * the first free number may be a gap (interrupted rotation, archive
-     * removed by hand); the archives above it belong to the total that the
-     * index rebuild gets.  A stat error only ends the count early.
-     */
-    for (total = max; ; total++) {
-        sprintf(tmpfn, "%s/logdir/lsb.events.%d",
-                daemonParams[LSB_SHAREDIR].paramValue, total + 1);
-        if (stat(tmpfn, &st) < 0)
+        if (count == alloc) {
+            int *bigger;
+
+            alloc = alloc ? 2 * alloc : 64;
+            bigger = realloc(nums, alloc * sizeof(int));
+            if (bigger == NULL) {
+                free(nums);
+                closedir(dirp);
+                chuser(batchId);
+                ls_syslog(LOG_ERR, "%s: out of memory for %d archives",
+                          fname, count);
+                return (-1);
+            }
+            nums = bigger;
+        }
+        nums[count++] = num;
+    }
+    closedir(dirp);
+
+    qsort(nums, count, sizeof(int), compareArchiveNumber);
+
+    /* the new segment takes .1 and the k-th smallest archive takes k + 1,
+     * so every gap is closed in this round */
+    gap = count + 1;
+    for (idx = 0; idx < count; idx++) {
+        if (nums[idx] != idx + 1) {
+            gap = idx + 1;
             break;
+        }
     }
 
-    while (i--) {
-
-        /* switch child: never rename once mbatchd is gone */
-        switchChildCheckParent();
-
-        sprintf(tmpfn, "%s/logdir/lsb.events.%d",
-                daemonParams[LSB_SHAREDIR].paramValue, i);
-        sprintf(eventfn, "%s/logdir/lsb.events.%d",
-                daemonParams[LSB_SHAREDIR].paramValue, i + 1);
-
-        if (rename(tmpfn, eventfn) == -1 && errno != ENOENT) {
-            int saveErrno = errno;
-
+    /*
+     * Above the gap the archives move down, ascending: the target is a gap
+     * or a slot an earlier move just freed.  Below the gap they move up,
+     * descending, so each target is empty as well.
+     */
+    for (idx = gap - 1; idx < count; idx++) {
+        if (nums[idx] == idx + 2)
+            continue;                       /* already in place */
+        if (nums[idx] < idx + 2) {
+            free(nums);
             chuser(batchId);
-            ls_syslog(LOG_ERR, I18N_FUNC_S_S_FAIL_M, fname,
-                      "rename", tmpfn, eventfn);
-            errno = saveErrno;
+            ls_syslog(LOG_ERR, "%s: archive %d is out of order", fname,
+                      nums[idx]);
+            return (-1);
+        }
+
+        snprintf(from, sizeof(from), "%s/lsb.events.%d", dirpath, nums[idx]);
+        snprintf(to, sizeof(to), "%s/lsb.events.%d", dirpath, idx + 2);
+        if (switchLogMoveArchive(fname, from, to) < 0) {
+            free(nums);
+            chuser(batchId);
             return (-1);
         }
     }
-    chuser(batchId);
 
-    return (total);
+    for (idx = gap - 1; idx >= 1; idx--) {
+        snprintf(from, sizeof(from), "%s/lsb.events.%d", dirpath, idx);
+        snprintf(to, sizeof(to), "%s/lsb.events.%d", dirpath, idx + 1);
+        if (switchLogMoveArchive(fname, from, to) < 0) {
+            free(nums);
+            chuser(batchId);
+            return (-1);
+        }
+    }
+
+    free(nums);
+
+    /* the archive segment of the old active file becomes .1, last, once
+     * slot 1 is empty */
+    snprintf(from, sizeof(from), "%s/lsb.events.0", dirpath);
+    snprintf(to, sizeof(to), "%s/lsb.events.1", dirpath);
+    if (switchLogMoveArchive(fname, from, to) < 0) {
+        chuser(batchId);
+        return (-1);
+    }
+
+    chuser(batchId);
+    return (count + 1);
+}
+
+/*
+ * Rename one archive, never overwriting anything: an unexpected file at the
+ * target aborts the round, whose files are then settled by the recovery.
+ * @param[in] fname: caller, for the log.
+ * @return: 0 on success, -1 on failure with errno set.
+ */
+static int
+switchLogMoveArchive(const char *fname, const char *from, const char *to)
+{
+    struct stat st;
+
+    errno = 0;
+    if (stat(to, &st) == 0 || errno != ENOENT) {
+        int saveErrno = errno ? errno : EEXIST;
+
+        ls_syslog(LOG_ERR, "\
+%s: %s already exists or cannot be checked, so %s is not moved; the switch \
+is retried", fname, to, from);
+        errno = saveErrno;
+        return (-1);
+    }
+
+    /* switch child: never rename once mbatchd is gone */
+    switchChildCheckParent();
+
+    if (rename(from, to) < 0) {
+        int saveErrno = errno;
+
+        ls_syslog(LOG_ERR, I18N_FUNC_S_S_FAIL_M, fname, "rename", from, to);
+        errno = saveErrno;
+        return (-1);
+    }
+
+    return (0);
+}
+
+static int
+compareArchiveNumber(const void *a, const void *b)
+{
+    int x = *(const int *)a;
+    int y = *(const int *)b;
+
+    return (x > y) - (x < y);
 }
 
 void
